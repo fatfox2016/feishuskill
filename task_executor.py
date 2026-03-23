@@ -1,117 +1,241 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-任务执行模块
+任务执行模块 - 增强版
 调用Clawdbot执行任务并返回结果
+包含循环预防机制，避免无限循环和递归调用
 """
 
 import subprocess
 import json
 import time
+import re
+import hashlib
 from datetime import datetime, timedelta
+from collections import defaultdict
+from typing import Dict, Optional, Any, List
 import requests
-from typing import Dict, Optional, Any
+
+
+class LoopPrevention:
+    """循环预防机制"""
+    
+    def __init__(self, max_calls_per_minute: int = 10, max_recursive_depth: int = 3):
+        self.max_calls_per_minute = max_calls_per_minute
+        self.max_recursive_depth = max_recursive_depth
+        self.call_history = defaultdict(list)
+        self.task_stack = []
+        self.task_hashes = set()
+    
+    def check_rate_limit(self, task_type: str) -> bool:
+        """检查调用频率限制"""
+        now = time.time()
+        minute_ago = now - 60
+        
+        self.call_history[task_type] = [
+            t for t in self.call_history[task_type] if t > minute_ago
+        ]
+        
+        if len(self.call_history[task_type]) >= self.max_calls_per_minute:
+            return False
+        
+        self.call_history[task_type].append(now)
+        return True
+    
+    def check_recursive_depth(self) -> bool:
+        """检查递归深度"""
+        return len(self.task_stack) < self.max_recursive_depth
+    
+    def check_task_duplicate(self, task_info: Dict) -> bool:
+        """检查任务是否重复执行"""
+        task_hash = hashlib.md5(
+            json.dumps(task_info, sort_keys=True).encode()
+        ).hexdigest()
+        
+        if task_hash in self.task_hashes:
+            return False
+        
+        self.task_hashes.add(task_hash)
+        return True
+    
+    def push_task(self, task_info: Dict):
+        """压入任务栈"""
+        self.task_stack.append(task_info)
+    
+    def pop_task(self):
+        """弹出任务栈"""
+        if self.task_stack:
+            self.task_stack.pop()
+    
+    def clear_history(self):
+        """清理历史记录"""
+        now = time.time()
+        for task_type in list(self.call_history.keys()):
+            self.call_history[task_type] = [
+                t for t in self.call_history[task_type] if t > now - 300
+            ]
+            if not self.call_history[task_type]:
+                del self.call_history[task_type]
+        
+        if len(self.task_hashes) > 100:
+            self.task_hashes = set(list(self.task_hashes)[-50:])
 
 
 class TaskExecutor:
-    """任务执行器"""
+    """任务执行器 - 带循环预防"""
+    
+    MAX_EXECUTION_TIME = 60
+    MAX_RETRIES = 3
+    RETRY_DELAY = 1
     
     def __init__(self, clawdbot_config: Dict):
         self.clawdbot_gateway = clawdbot_config.get("gateway_url", "http://localhost:18789")
         self.token = clawdbot_config.get("token", "")
         self.session = requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {self.token}"})
+        self.loop_prevention = LoopPrevention()
+        self._last_cleanup = time.time()
     
-    def execute_task(self, task_info: Dict) -> Dict:
+    def execute_task(self, task_info: Dict, depth: int = 0) -> Dict:
         """
-        执行任务
+        执行任务 - 带循环预防
         
         Args:
             task_info: 任务信息
+            depth: 当前递归深度
             
         Returns:
             dict: 执行结果
         """
+        if depth > self.loop_prevention.max_recursive_depth:
+            return {
+                "success": False,
+                "error": "递归深度超限，可能存在循环调用",
+                "suggestion": "请检查任务是否存在相互调用的情况"
+            }
+        
         task_type = task_info.get("task_type", "")
         params = task_info.get("params", {})
         
+        if not self.loop_prevention.check_rate_limit(task_type):
+            return {
+                "success": False,
+                "error": f"任务 '{task_type}' 调用频率过高",
+                "suggestion": f"每分钟最多调用 {self.loop_prevention.max_calls_per_minute} 次"
+            }
+        
+        if not self.loop_prevention.check_task_duplicate(task_info):
+            return {
+                "success": False,
+                "error": "检测到重复任务，可能存在循环",
+                "suggestion": "请检查任务配置，避免重复调用"
+            }
+        
+        self.loop_prevention.push_task(task_info)
+        
         try:
-            if task_type == "create_script":
-                return self._create_script(params)
-            elif task_type == "analyze_stock":
-                return self._analyze_stock(params)
-            elif task_type == "set_reminder":
-                return self._set_reminder(params)
-            elif task_type == "send_message":
-                return self._send_message(params)
-            elif task_type == "run_command":
-                return self._run_command(params)
-            elif task_type == "web_search":
-                return self._web_search(params)
-            elif task_type == "web_fetch":
-                return self._web_fetch(params)
-            else:
-                return {
-                    "success": False,
-                    "error": f"不支持的任务类型: {task_type}",
-                    "suggestion": "请查看支持的任务类型列表"
-                }
+            result = self._execute_task_internal(task_type, params, depth)
+            return result
+        except requests.exceptions.Timeout:
+            return {
+                "success": False,
+                "error": "任务执行超时",
+                "suggestion": f"任务执行时间超过 {self.MAX_EXECUTION_TIME} 秒"
+            }
+        except requests.exceptions.ConnectionError:
+            return {
+                "success": False,
+                "error": "无法连接到 Clawdbot Gateway",
+                "suggestion": "请确保 Gateway 服务正在运行"
+            }
         except Exception as e:
             return {
                 "success": False,
                 "error": str(e),
                 "suggestion": "请检查任务参数是否正确"
             }
+        finally:
+            self.loop_prevention.pop_task()
+            
+            if time.time() - self._last_cleanup > 60:
+                self.loop_prevention.clear_history()
+                self._last_cleanup = time.time()
+    
+    def _execute_task_internal(self, task_type: str, params: Dict, depth: int) -> Dict:
+        """内部任务执行逻辑"""
+        task_handlers = {
+            "create_script": self._create_script,
+            "analyze_stock": self._analyze_stock,
+            "set_reminder": self._set_reminder,
+            "send_message": self._send_message,
+            "run_command": self._run_command,
+            "web_search": self._web_search,
+            "web_fetch": self._web_fetch
+        }
+        
+        handler = task_handlers.get(task_type)
+        if not handler:
+            return {
+                "success": False,
+                "error": f"不支持的任务类型: {task_type}",
+                "suggestion": "请查看支持的任务类型列表"
+            }
+        
+        return handler(params)
     
     def _create_script(self, params: Dict) -> Dict:
         """创建脚本文件"""
         language = params.get("language", "Python")
         description = params.get("description", "")
         
-        # 根据语言创建模板
-        if language.lower() == "python":
-            content = f'#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\n"""\n{description}\n"""\n\nif __name__ == "__main__":\n    print("脚本执行中...")\n'
-            file_ext = ".py"
-        elif language.lower() == "javascript":
-            content = f"// {description}\n\nconsole.log('脚本执行中...');\n"
-            file_ext = ".js"
-        elif language.lower() == "java":
-            content = 'public class Main {\n    // ' + description + '\n    public static void main(String[] args) {\n        System.out.println("脚本执行中...");\n    }\n}\n'
-            file_ext = ".java"
-        elif language.lower() == "c++":
-            content = '#include <iostream>\n\n// ' + description + '\nint main() {\n    std::cout << "脚本执行中..." << std::endl;\n    return 0;\n}\n'
-            file_ext = ".cpp"
-        else:
+        templates = {
+            "python": {
+                "ext": ".py",
+                "content": f'#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\n"""\n{description}\n"""\n\nif __name__ == "__main__":\n    print("脚本执行中...")\n'
+            },
+            "javascript": {
+                "ext": ".js",
+                "content": f"// {description}\n\nconsole.log('脚本执行中...');\n"
+            },
+            "java": {
+                "ext": ".java",
+                "content": 'public class Main {\n    // ' + description + '\n    public static void main(String[] args) {\n        System.out.println("脚本执行中...");\n    }\n}\n'
+            },
+            "c++": {
+                "ext": ".cpp",
+                "content": '#include <iostream>\n\n// ' + description + '\nint main() {\n    std::cout << "脚本执行中..." << std::endl;\n    return 0;\n}\n'
+            }
+        }
+        
+        lang_lower = language.lower()
+        if lang_lower not in templates:
             return {
                 "success": False,
                 "error": f"不支持的编程语言: {language}",
                 "suggestion": "请使用Python、JavaScript、Java或C++"
             }
         
-        # 创建脚本文件
         import os
         script_dir = "C:\\Users\\Administrator\\clawd\\scripts"
         os.makedirs(script_dir, exist_ok=True)
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"script_{timestamp}{file_ext}"
+        filename = f"script_{timestamp}{templates[lang_lower]['ext']}"
         file_path = os.path.join(script_dir, filename)
         
         with open(file_path, "w", encoding="utf-8") as f:
-            f.write(content)
+            f.write(templates[lang_lower]["content"])
         
         return {
             "success": True,
-            "result": f"脚本文件已创建，包含基本模板\n你可以根据需要修改内容",
+            "result": f"脚本文件已创建",
             "file_path": file_path
         }
     
     def _analyze_stock(self, params: Dict) -> Dict:
         """分析股票行情"""
-        time_period = params.get("time_period", "今天")
-        
-        # 检查是否在交易时间
         now = datetime.now()
+        
         if now.weekday() >= 5:
             return {
                 "success": False,
@@ -126,9 +250,8 @@ class TaskExecutor:
                 "suggestion": "请在交易时间(9:30-15:00)使用此功能"
             }
         
-        # 调用A股分析技能
         try:
-            result = self._call_clawdbot_skill("a-stock-analyzer", {})
+            result = self._call_clawdbot_skill("a-stock-analyzer", {}, timeout=30)
             return {
                 "success": True,
                 "result": result.get("result", "股票分析完成")
@@ -147,26 +270,21 @@ class TaskExecutor:
         content = params.get("content", "")
         
         try:
-            # 解析时间
             reminder_time = self._parse_reminder_time(time_str, date_str)
-            
-            # 使用cron设置提醒
             cron_expr = self._datetime_to_cron(reminder_time)
             
-            # 创建提醒任务
             job_name = f"reminder_{int(time.time())}"
             payload = {
                 "kind": "systemEvent",
                 "text": f"提醒: {content}"
             }
             
-            # 调用Clawdbot的cron工具
             result = self._call_clawdbot_tool("cron", "add", {
                 "name": job_name,
                 "schedule": {"kind": "cron", "expr": cron_expr, "tz": "Asia/Shanghai"},
                 "sessionTarget": "isolated",
                 "payload": payload
-            })
+            }, timeout=10)
             
             return {
                 "success": True,
@@ -191,17 +309,23 @@ class TaskExecutor:
                 "suggestion": "请提供接收者和消息内容"
             }
         
-        # 调用Clawdbot的message工具
-        result = self._call_clawdbot_tool("message", "send", {
-            "channel": "feishu",
-            "to": receiver,
-            "message": content
-        })
-        
-        return {
-            "success": True,
-            "result": f"消息已发送给{receiver}"
-        }
+        try:
+            result = self._call_clawdbot_tool("message", "send", {
+                "channel": "feishu",
+                "to": receiver,
+                "message": content
+            }, timeout=10)
+            
+            return {
+                "success": True,
+                "result": f"消息已发送给{receiver}"
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "error": str(e),
+                "suggestion": "请检查接收者是否正确"
+            }
     
     def _run_command(self, params: Dict) -> Dict:
         """执行系统命令"""
@@ -214,9 +338,19 @@ class TaskExecutor:
                 "suggestion": "请提供要执行的命令"
             }
         
+        dangerous_commands = ["rm -rf", "del /", "format", "shutdown", "reboot"]
+        for dangerous in dangerous_commands:
+            if dangerous in command.lower():
+                return {
+                    "success": False,
+                    "error": f"禁止执行危险命令: {dangerous}",
+                    "suggestion": "请使用安全的命令"
+                }
+        
         try:
             output = subprocess.check_output(
-                command, shell=True, stderr=subprocess.STDOUT, encoding="utf-8", timeout=30
+                command, shell=True, stderr=subprocess.STDOUT, 
+                encoding="utf-8", timeout=30
             )
             return {
                 "success": True,
@@ -250,7 +384,7 @@ class TaskExecutor:
             result = self._call_clawdbot_tool("web_search", "", {
                 "query": query,
                 "count": 3
-            })
+            }, timeout=30)
             
             if result.get("success"):
                 return {
@@ -276,11 +410,18 @@ class TaskExecutor:
                 "suggestion": "请提供要抓取的网页URL"
             }
         
+        if not url.startswith(("http://", "https://")):
+            return {
+                "success": False,
+                "error": "URL格式不正确",
+                "suggestion": "请提供以 http:// 或 https:// 开头的URL"
+            }
+        
         try:
             result = self._call_clawdbot_tool("web_fetch", "", {
                 "url": url,
                 "extractMode": "markdown"
-            })
+            }, timeout=30)
             
             if result.get("success"):
                 return {
@@ -295,23 +436,23 @@ class TaskExecutor:
                 "suggestion": "请检查URL是否正确或网络连接"
             }
     
-    def _call_clawdbot_tool(self, tool_name: str, action: str, params: Dict) -> Dict:
-        """调用Clawdbot工具"""
+    def _call_clawdbot_tool(self, tool_name: str, action: str, params: Dict, timeout: int = 30) -> Dict:
+        """调用Clawdbot工具 - 带超时控制"""
         endpoint = f"{self.clawdbot_gateway}/v1/tools/{tool_name}"
         
         if action:
             endpoint += f"/{action}"
         
-        response = self.session.post(endpoint, json=params)
+        response = self.session.post(endpoint, json=params, timeout=timeout)
         response.raise_for_status()
         
         return response.json()
     
-    def _call_clawdbot_skill(self, skill_name: str, params: Dict) -> Dict:
-        """调用Clawdbot技能"""
+    def _call_clawdbot_skill(self, skill_name: str, params: Dict, timeout: int = 30) -> Dict:
+        """调用Clawdbot技能 - 带超时控制"""
         endpoint = f"{self.clawdbot_gateway}/v1/skills/{skill_name}"
         
-        response = self.session.post(endpoint, json=params)
+        response = self.session.post(endpoint, json=params, timeout=timeout)
         response.raise_for_status()
         
         return response.json()
@@ -320,7 +461,6 @@ class TaskExecutor:
         """解析提醒时间"""
         now = datetime.now()
         
-        # 解析日期
         if date_str in ["今天", "今日"]:
             reminder_date = now.date()
         elif date_str in ["明天", "明日"]:
@@ -330,7 +470,6 @@ class TaskExecutor:
         elif date_str in ["昨天", "昨日"]:
             raise ValueError("不能设置过去时间的提醒")
         else:
-            # 尝试解析日期格式，如'2024-01-01'或'1月1日'
             try:
                 if re.search(r"\d{4}-\d{1,2}-\d{1,2}", date_str):
                     reminder_date = datetime.strptime(date_str, "%Y-%m-%d").date()
@@ -342,7 +481,6 @@ class TaskExecutor:
             except:
                 raise ValueError(f"无法解析日期: {date_str}")
         
-        # 解析时间
         if not time_str:
             raise ValueError("请指定提醒时间")
         
@@ -371,7 +509,6 @@ class TaskExecutor:
 
 
 if __name__ == "__main__":
-    # 测试代码
     executor = TaskExecutor({"token": "your_token_here"})
     
     test_tasks = [
