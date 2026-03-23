@@ -1,0 +1,25 @@
+{
+  "feishu": {
+    "app_id": "cli_a924c09af03ddbca",
+    "app_secret": "dKjhPRzErsqgmAe3mjewCgGmi5qhrfkU",
+    "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/1cc4e38d-c954-4875-b67d-fc88f44c4dad",
+    "verify_token": ""
+  },
+  "clawdbot": {
+    "gateway_url": "http://localhost:18789",
+    "token": "019c5a4605abf211e2daf6ee14d6e41634b7c6bc5812e862"
+  },
+  "task_config": {
+    "supported_tasks": [
+      "create_script",
+      "analyze_stock",
+      "set_reminder",
+      "send_message",
+      "run_command",
+      "web_search",
+      "web_fetch"
+    ],
+    "max_task_duration": 3600,
+    "command_prefix": "@任务机器人"
+  }
+}
